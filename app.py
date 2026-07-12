@@ -460,13 +460,19 @@ with tab_main:
 
         progress.progress(45, text="📊 正在计算组合收益...")
 
-        # 计算组合收益
+        # 计算组合收益（完整时间段，不截断）
         portfolio_returns = calculate_portfolio_returns(prices, weights, rebalance)
         portfolio_cum = (1 + portfolio_returns).cumprod()
+
+        # 保存完整的组合收益（用于绩效指标计算，不受基准截断影响）
+        full_portfolio_returns = portfolio_returns.copy()
+        full_portfolio_cum = portfolio_cum.copy()
 
         # 计算基准收益（支持多资产加权，带 try/except 兜底）
         benchmark_returns = None
         benchmark_cum = None
+        aligned_portfolio_cum = portfolio_cum  # 默认用完整组合
+        aligned_portfolio_returns = portfolio_returns
         if has_benchmark:
             try:
                 if len(bench_tickers) == 1:
@@ -475,11 +481,22 @@ with tab_main:
                     benchmark_returns = calculate_benchmark_portfolio_returns(bench_prices, bench_weights)
                 if benchmark_returns is not None and not benchmark_returns.empty:
                     benchmark_cum = (1 + benchmark_returns).cumprod()
+                    # 仅对齐图表显示用的数据，不截断原始组合收益
                     common_idx = portfolio_cum.index.intersection(benchmark_cum.index)
-                    portfolio_cum = portfolio_cum.loc[common_idx]
+                    aligned_portfolio_cum = portfolio_cum.loc[common_idx]
+                    aligned_portfolio_returns = portfolio_returns.loc[common_idx]
                     benchmark_cum = benchmark_cum.loc[common_idx]
-                    portfolio_returns = portfolio_returns.loc[common_idx]
                     benchmark_returns = benchmark_returns.loc[common_idx]
+                    # 提示用户基准数据的实际起始时间
+                    bench_start = benchmark_cum.index[0].strftime("%Y-%m-%d")
+                    if common_idx[0] > portfolio_cum.index[0]:
+                        port_start = portfolio_cum.index[0].strftime("%Y-%m-%d")
+                        st.info(
+                            f"ℹ️ 基准数据从 **{bench_start}** 开始，"
+                            f"组合数据从 **{port_start}** 开始。"
+                            f"绩效指标基于组合完整时段（{port_start} 起）计算，"
+                            f"图表中基准从 {bench_start} 开始显示。"
+                        )
                 else:
                     benchmark_returns = None
                     has_benchmark = False
@@ -490,8 +507,8 @@ with tab_main:
 
         progress.progress(60, text="📊 正在计算绩效指标...")
 
-        # 计算指标
-        port_metrics = compute_metrics(portfolio_returns)
+        # 计算指标：组合使用完整时间段，基准使用完整基准时间段
+        port_metrics = compute_metrics(full_portfolio_returns)
         port_metrics["类型"] = "组合"
         metrics_list = [port_metrics]
         if has_benchmark and benchmark_returns is not None:
@@ -515,7 +532,8 @@ with tab_main:
                 )
                 if hedge_returns is not None:
                     hedge_cum = (1 + hedge_returns).cumprod()
-                    common_idx = portfolio_cum.index.intersection(hedge_cum.index)
+                    # 对冲也使用对齐后的组合时间段
+                    common_idx = aligned_portfolio_cum.index.intersection(hedge_cum.index)
                     hedge_cum = hedge_cum.loc[common_idx]
                     hedge_metrics = compute_metrics(hedge_returns.loc[common_idx])
                     hedge_metrics["类型"] = "含对冲"
@@ -524,14 +542,14 @@ with tab_main:
 
         progress.progress(85, text="⚡ 正在进行压力测试...")
 
-        # 压力测试
+        # 压力测试（使用完整组合收益，不受基准截断影响）
         selected_stress = st.session_state.selected_stress
         selected_events = {
             k: STRESS_EVENTS[k] for k in selected_stress if k in STRESS_EVENTS
         }
         stress_df = pd.DataFrame()
         if selected_events:
-            stress_df = stress_test(portfolio_returns, benchmark_returns, selected_events)
+            stress_df = stress_test(full_portfolio_returns, benchmark_returns, selected_events)
 
         progress.progress(100, text="✅ 完成！")
         progress.empty()
@@ -539,11 +557,13 @@ with tab_main:
         # 保存结果到 session state
         st.session_state.backtest_results = {
             "metrics_df": metrics_df,
-            "portfolio_cum": portfolio_cum,
+            "portfolio_cum": aligned_portfolio_cum,   # 图表显示用（与基准对齐）
             "benchmark_cum": benchmark_cum,
             "hedge_cum": hedge_cum,
-            "portfolio_returns": portfolio_returns,
+            "portfolio_returns": aligned_portfolio_returns,  # 图表显示用（与基准对齐）
             "benchmark_returns": benchmark_returns,
+            "full_portfolio_returns": full_portfolio_returns,  # 完整组合收益
+            "full_portfolio_cum": full_portfolio_cum,          # 完整权益曲线
             "stress_df": stress_df,
             "tickers_str": tickers_str,
             "weights_str": weights_str,

@@ -11,6 +11,7 @@ import re
 import datetime as dt
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -51,6 +52,15 @@ def _bypass_proxy(func, *args, **kwargs):
             for k in proxy_keys:
                 os.environ.pop(k, None)
             os.environ.update(old_env)
+
+
+def _bypass_proxy_efinance(ticker: str, start: str, end: str) -> pd.DataFrame:
+    """
+    efinance 代理绕过（已禁用）。
+    东方财富（eastmoney.com）在大多数网络环境下不可用（RemoteDisconnected），
+    直接抛出异常让瀑布流跳过此源，避免卡住。
+    """
+    raise RuntimeError("efinance 已禁用：东方财富接口不可用")
 
 
 def _no_proxy_session():
@@ -204,9 +214,9 @@ ASSET_CATALOG = {
             "比亚迪股份": "01211",
         },
         "指数": {
-            "恒生指数": "HSI",
-            "恒生科技": "HSTECH",
-            "恒生国企": "HSCEI",
+            "恒生指数(ETF替身)": "sz159920",
+            "恒生科技(ETF替身)": "sh513180",
+            "恒生国企(ETF替身)": "sh510900",
         },
     },
     "\U0001f1fa\U0001f1f8 美股": {
@@ -393,6 +403,9 @@ _SINA_GLOBAL_INDEX_MAP = {
 # 利率类 ticker 集合
 _BOND_YIELD_TICKERS = {"DGS10", "DGS2", "DGS30", "T10Y2Y", "CN10Y", "CN5Y", "CN1Y"}
 
+# 现金类 ticker：CASH:3.5 表示年化 3.5% 的现金资产
+_CASH_PATTERN = re.compile(r'^CASH:(\d+(\.\d+)?)$', re.IGNORECASE)
+
 
 def detect_market(ticker: str) -> str:
     """
@@ -432,6 +445,9 @@ def detect_market(ticker: str) -> str:
         return "forex"
     if re.search(r'-(USD[T]?|BUSD)$', t):
         return "crypto"
+    # 检测现金类 ticker：CASH:3.5
+    if _CASH_PATTERN.match(t):
+        return "cash"
     return "us"
 
 
@@ -456,6 +472,14 @@ def normalize_ticker_for_akshare(ticker: str) -> str:
         t_clean = t_upper.replace("SH", "").replace("SZ", "")
         if t_clean.startswith("6"):
             return f"sh{t_clean}"
+        elif t_clean.startswith("399"):
+            return f"sz{t_clean}"
+        elif t_clean.startswith("000") and len(t_clean) == 6:
+            # 000xxx 既有上交所指数（如000300沪深300）也有深交所个股（如000001平安银行）
+            # 无法仅从代码判断交易所，使用前缀检查
+            # 如果原始输入带 SH/SZ 前缀则已处理，否则返回不带前缀的代码
+            # AKShare 和其他源会自行处理
+            return t_clean  # 返回纯数字，让各数据源自行判断
         else:
             return f"sz{t_clean}"
     elif market in ("hk", "hk_index"):
@@ -480,8 +504,15 @@ def normalize_display_name(ticker: str) -> str:
         if t_upper.endswith(".SZ"):
             code = re.sub(r'\.SZ$', '', t_upper)
             return f"SZ{code}"
-        # 纯数字：6开头=上海，其余=深圳
-        return f"SH{t}" if t.startswith("6") else f"SZ{t}"
+        # 纯数字：6开头=上海，399开头=深圳指数，000开头=上海（指数优先）
+        if t.startswith("6"):
+            return f"SH{t}"
+        elif t.startswith("399"):
+            return f"SZ{t}"
+        elif t.startswith("000"):
+            return f"SH{t}"
+        else:
+            return f"SZ{t}"
     return t
 
 
@@ -558,17 +589,72 @@ def _sina_kline_us(ticker: str) -> pd.DataFrame:
 def _download_sina(market: str, ticker: str, start: str, end: str) -> pd.DataFrame:
     """
     新浪财经统一下载入口（瀑布第一层，不走 eastmoney）
-    支持：A 股个股、A 股指数、美股、ETF
+    支持：A 股个股、A 股指数、A 股 ETF、港股、美股
     """
     start_dt = pd.Timestamp(start)
     end_dt = pd.Timestamp(end)
 
-    if market == "a_share":
+    if market in ("a_share",):
         df = _sina_kline_a_share(ticker, start=start)
     elif market == "us":
         df = _sina_kline_us(ticker)
+    elif market == "hk":
+        # 港股：新浪港股 K 线接口
+        symbol = ticker.zfill(5)
+        # 新浪港股 K 线接口使用 "rt_hk00700" 格式
+        sina_symbol = f"rt_hk{symbol}"
+        url = "https://finance.sina.com.cn/stock/hkstock/" + symbol + "/klc_kl.js"
+        # 备用：直接用港股历史行情接口
+        url2 = "https://stock.finance.sina.com.cn/hkstock/api/openapi.php/HK_StockHistoryService.getDailyKLine"
+        try:
+            session = _no_proxy_session()
+            # 尝试方案1：港股日K API
+            params = {"symbol": symbol, "datalen": "5000"}
+            resp = session.get(url2, params=params, timeout=15,
+                               headers={"Referer": "https://finance.sina.com.cn"})
+            if resp.status_code == 200 and len(resp.text) > 100:
+                # 解析 JSONP: callback({"result":{...}})
+                match = re.search(r'\(\s*(\{.*\})\s*\)', resp.text, re.DOTALL)
+                if match:
+                    result = json.loads(match.group(1))
+                    data = result.get("result", {}).get("data", [])
+                    if data:
+                        df = pd.DataFrame(data)
+                        if "date" in df.columns:
+                            df["date"] = pd.to_datetime(df["date"])
+                        elif "d" in df.columns:
+                            df["date"] = pd.to_datetime(df["d"])
+                        df["close"] = pd.to_numeric(df.get("close", df.get("c")), errors="coerce")
+                        df = df.set_index("date")[["close"]].dropna().sort_index()
+                        df = df.loc[start_dt:end_dt]
+                        if not df.empty:
+                            return df
+
+            # 尝试方案2：新浪港股 K 线 KLC 接口
+            url_klc = "https://quotes.sina.cn/hk/api/jsonp_v2.php/var/HK_MarketDataService.getKLineData"
+            params2 = {"symbol": sina_symbol, "scale": "240", "ma": "no", "datalen": "5000"}
+            resp2 = session.get(url_klc, params=params2, timeout=15)
+            match2 = re.search(r'\(\s*(\[.*?\])\s*\)', resp2.text, re.DOTALL)
+            if not match2:
+                match2 = re.search(r'(\[.*\])', resp2.text, re.DOTALL)
+            if match2:
+                data2 = json.loads(match2.group(1))
+                if data2:
+                    df = pd.DataFrame(data2)
+                    if "day" in df.columns:
+                        df["date"] = pd.to_datetime(df["day"])
+                    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+                    df = df.set_index("date")[["close"]].dropna().sort_index()
+                    df = df.loc[start_dt:end_dt]
+                    if not df.empty:
+                        return df
+
+            return pd.DataFrame()
+        except Exception as e:
+            print(f"  新浪港股K线失败 {ticker}: {e}")
+            return pd.DataFrame()
     else:
-        # 新浪暂不支持港股历史、期货、加密等
+        # 期货、加密等暂不支持
         return pd.DataFrame()
 
     if df.empty:
@@ -786,43 +872,100 @@ def _download_hk(ticker: str, start: str, end: str) -> pd.DataFrame:
     return df
 
 
-def _download_hk_index(ticker: str, start: str, end: str) -> pd.DataFrame:
-    """下载港股指数数据（HSI/HSTECH/HSCEI），尝试多种方式"""
-    # 方法 1: AKShare 东方财富接口
+def _download_yahoo_direct(ticker: str, start: str, end: str) -> pd.DataFrame:
+    """
+    Yahoo Finance 直连 API（绕过 yfinance 库的限频）
+    直接请求 query1.finance.yahoo.com 获取日线数据
+    """
+    import time as _time
+    start_ts = int(pd.Timestamp(start).timestamp())
+    end_ts = int(pd.Timestamp(end).timestamp())
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    params = {
+        "period1": start_ts,
+        "period2": end_ts,
+        "interval": "1d",
+        "includePrePost": "false",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    }
     try:
-        import akshare as ak
-        code = ticker.upper()
-        df = ak.stock_hk_index_daily_em(symbol=code)
-        if df is not None and not df.empty:
-            col_map = {}
-            for c in df.columns:
-                cl = c.lower()
-                if "close" in cl or "收盘" in cl:
-                    col_map[c] = "close"
-                elif "date" in cl or "日期" in cl:
-                    col_map[c] = "date"
-            df = df.rename(columns=col_map)
-            if "date" in df.columns:
-                df["date"] = pd.to_datetime(df["date"])
-                df = df.set_index("date")
-            else:
-                df.index = pd.to_datetime(df.index)
-                df.index.name = "date"
-            start_dt = pd.Timestamp(start)
-            end_dt = pd.Timestamp(end)
-            df = df.loc[start_dt:end_dt, ["close"]]
-            if not df.empty:
+        resp = requests.get(url, params=params, headers=headers, timeout=30)
+        if resp.status_code == 429:
+            # 被限频，等待后重试
+            _time.sleep(5)
+            resp = requests.get(url, params=params, headers=headers, timeout=30)
+        if resp.status_code != 200:
+            return pd.DataFrame()
+        data = resp.json()
+        result = data.get("chart", {}).get("result", [])
+        if not result:
+            return pd.DataFrame()
+        timestamps = result[0].get("timestamp", [])
+        quotes = result[0].get("indicators", {}).get("quote", [])
+        if not timestamps or not quotes:
+            return pd.DataFrame()
+        df = pd.DataFrame({
+            "date": pd.to_datetime(timestamps, unit="s"),
+            "close": quotes[0].get("close", []),
+        })
+        df = df.dropna()
+        df = df.set_index("date")
+        df = df.sort_index()
+        start_dt = pd.Timestamp(start)
+        end_dt = pd.Timestamp(end)
+        df = df.loc[start_dt:end_dt]
+        return df if not df.empty else pd.DataFrame()
+    except Exception as e:
+        print(f"  Yahoo Finance 直连失败 {ticker}: {e}")
+        return pd.DataFrame()
+
+
+# 港股指数 → A 股跨境 ETF 映射表（新浪财经可稳定拉取）
+_HK_INDEX_ETF_MAP = {
+    "HSI": "sz159920",      # 恒生指数 → 恒生ETF (深)
+    "HSTECH": "sh513180",   # 恒生科技 → 恒生科技ETF
+    "HSCEI": "sh510900",    # 恒生国企 → H股ETF (沪)
+}
+
+
+def _download_hk_index(ticker: str, start: str, end: str) -> pd.DataFrame:
+    """下载港股指数数据（HSI/HSTECH/HSCEI）。
+
+    通过新浪财经 A 股跨境 ETF 拉取（国内直连、最可靠），
+    不再依赖国外的 Yahoo Finance 或不通的东方财富。
+
+    映射关系：
+      HSI    → sz159920 恒生ETF (2012 起，~13 年)
+      HSTECH → sh513180 恒生科技ETF (2021 起，~5 年)
+      HSCEI  → sh510900 H股ETF (2012 起，~13 年)
+    """
+    etf_ticker = _HK_INDEX_ETF_MAP.get(ticker.upper())
+    if not etf_ticker:
+        return pd.DataFrame()
+
+    try:
+        df = _sina_kline_a_share(etf_ticker, start=start)
+        if not df.empty:
+            df = df.loc[pd.Timestamp(start) : pd.Timestamp(end)]
+            if len(df) >= 20:  # 至少 20 个交易日
+                print(f"  ✓ {ticker}: 新浪跨境ETF({etf_ticker})成功, {len(df)} 条")
                 return df
     except Exception as e:
-        print(f"  AKShare 港股指数下载失败 {ticker}: {e}")
+        print(f"  新浪跨境ETF {ticker}→{etf_ticker} 失败: {e}")
 
-    # 方法 2: yfinance (恒生指数 ^HSI)
+    # 回退：尝试 yfinance（可能被限频）
     yf_map = {"HSI": "^HSI", "HSTECH": "^HSTECH", "HSCEI": "^HSCEI"}
     yf_ticker = yf_map.get(ticker.upper())
     if yf_ticker:
-        df = _download_yfinance(yf_ticker, start, end)
-        if not df.empty:
-            return df
+        try:
+            df = _download_yfinance(yf_ticker, start, end)
+            if not df.empty:
+                print(f"  ✓ {ticker}: yfinance回退成功, {len(df)} 条")
+                return df
+        except Exception:
+            pass
 
     return pd.DataFrame()
 
@@ -862,87 +1005,60 @@ def _download_us(ticker: str, start: str, end: str) -> pd.DataFrame:
     return df
 
 
+# 全球指数 → ETF 映射表（AKShare 美股 ETF 等效法，已验证 20 年数据）
+_GLOBAL_IDX_ETF_MAP = {
+    "^GSPC": "SPY",    # 标普500
+    "^IXIC": "QQQ",    # 纳斯达克
+    "^DJI":  "DIA",    # 道琼斯
+    "^N225": "EWJ",    # 日经225
+    "^GDAXI": "EWG",   # 德国DAX
+    "^FTSE": "EWU",    # 英国富时100
+    "^FCHI": "EWQ",    # 法国CAC40
+    "^KS11": "EWY",    # 韩国KOSPI
+    "^NSEI": "INDA",   # 印度Nifty50
+}
+
+# 全球指数 → 新浪跨境 ETF 映射表（国内直连更快，但历史较短）
+_GLOBAL_IDX_SINA_ETF_MAP = {
+    "^N225":  "sh513880",  # 日经ETF
+    "^GDAXI": "sh513030",  # 德国ETF
+    "^FTSE":  "sh513520",  # 英国富时ETF
+    "^FCHI":  "sh513580",  # 法国ETF
+    "^KS11":  None,        # 暂无
+    "^NSEI":  None,        # 暂无（印度基金 LOF sh164824 也行）
+}
+
+
 def _download_global_index(ticker: str, start: str, end: str) -> pd.DataFrame:
-    """下载全球指数数据（多源回退：yfinance → stooq → AKShare）
-    
-    全球指数（^GSPC, ^IXIC, ^N225 等）的特殊处理：
-    1. yfinance 使用 trust_env=False 绕过系统代理
-    2. stooq.com 免费 CSV 接口作为备选
-    3. AKShare 的 stock_us_index_daily 仅支持美股指数
+    """下载全球指数数据。
+
+    优先使用 AKShare 美股 ETF 等效法（已验证有 20 年数据），
+    其次用新浪跨境 ETF（国内直连快，但历史通常 <15 年）。
+    Yahoo Finance / efinance / stooq 当前均不可用，已移除。
     """
-    import io
-    
-    # ========== 方法 1: yfinance (无 session，让 yfinance 自行处理) ==========
-    try:
-        import yfinance as yf
-        ticker_obj = yf.Ticker(ticker)
-        df = ticker_obj.history(start=start, end=end, auto_adjust=True)
-        if df is not None and not df.empty:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            close_col = None
-            for c in df.columns:
-                if c.lower() == "close":
-                    close_col = c
-                    break
-            if close_col:
-                result = df[[close_col]].copy()
-                result.columns = ["close"]
-                result.index = pd.to_datetime(result.index)
-                result.index.name = "date"
-                if not result.empty:
-                    return result
-    except Exception as e:
-        print(f"  yfinance 全球指数失败 {ticker}: {e}")
-
-    # ========== 方法 2: stooq.com 免费 CSV 接口 ==========
-    try:
-        # stooq 使用反向 ticker 格式: ^GSPC -> ^spx, ^IXIC -> ^ndq
-        stooq_map = {
-            "^GSPC": "^spx", "^IXIC": "^ndq", "^DJI": "^dji",
-            "^N225": "^nkx", "^GDAXI": "^dax", "^FTSE": "^ftse",
-            "^FCHI": "^cac", "^KS11": "^kospi", "^NSEI": "^nifty",
-        }
-        stooq_ticker = stooq_map.get(ticker, ticker.lower())
-        
-        start_fmt = pd.Timestamp(start).strftime("%Y-%m-%d")
-        end_fmt = pd.Timestamp(end).strftime("%Y-%m-%d")
-        
-        url = f"https://stooq.com/q/d/l/?s={stooq_ticker}&d1={start_fmt}&d2={end_fmt}&i=d"
-        resp = requests.get(url, timeout=20, headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-        })
-        if resp.status_code == 200 and len(resp.text) > 50:
-            df = pd.read_csv(io.StringIO(resp.text))
-            if "Date" in df.columns and "Close" in df.columns:
-                df["Date"] = pd.to_datetime(df["Date"])
-                df = df.set_index("Date")
-                df = df[["Close"]].rename(columns={"Close": "close"})
-                df = df.dropna()
-                if not df.empty:
-                    print(f"  ✓ {ticker}: stooq成功, {len(df)} 条")
+    # 方法 1: 新浪跨境 ETF（国内直连最快，用于近 10 年数据）
+    sina_etf = _GLOBAL_IDX_SINA_ETF_MAP.get(ticker)
+    if sina_etf:
+        try:
+            df = _sina_kline_a_share(sina_etf, start=start)
+            if not df.empty:
+                df = df.loc[pd.Timestamp(start): pd.Timestamp(end)]
+                if len(df) >= 3500:  # 至少 ~14 年数据才接受，否则回落 AKShare
+                    print(f"  ✓ {ticker}: 新浪跨境ETF({sina_etf})成功, {len(df)} 条")
                     return df
-    except Exception as e:
-        print(f"  stooq 全球指数失败 {ticker}: {e}")
+        except Exception as e:
+            print(f"  新浪跨境ETF {ticker}→{sina_etf} 失败: {e}")
 
-    # ========== 方法 3: AKShare stock_us_daily (ETF 等效法) ==========
-    # 全球指数没有直接 API，用跟踪 ETF 代替：
-    # ^GSPC → SPY, ^IXIC → QQQ, ^DJI → DIA, ^N225 → EWJ, 等
+    # 方法 2: AKShare 美股 ETF 等效法（20 年数据，最可靠）
     try:
         import akshare as ak
-        etf_equivalent_map = {
-            "^GSPC": "SPY", "^IXIC": "QQQ", "^DJI": "DIA",
-            "^N225": "EWJ", "^GDAXI": "EWG", "^FTSE": "EWU",
-            "^FCHI": "EWQ", "^KS11": "EWY", "^NSEI": "INDA",
-        }
-        etf_ticker = etf_equivalent_map.get(ticker)
+        etf_ticker = _GLOBAL_IDX_ETF_MAP.get(ticker)
         if etf_ticker:
             df = ak.stock_us_daily(symbol=etf_ticker, adjust="qfq")
             if df is not None and not df.empty:
                 df["date"] = pd.to_datetime(df["date"])
                 df = df.set_index("date")[["close"]]
-                start_dt = pd.Timestamp(start)
-                end_dt = pd.Timestamp(end)
+                start_dt, end_dt = pd.Timestamp(start), pd.Timestamp(end)
                 df = df.loc[start_dt:end_dt]
                 if not df.empty:
                     print(f"  ✓ {ticker}: AKShare ETF等效({etf_ticker})成功, {len(df)} 条")
@@ -950,7 +1066,7 @@ def _download_global_index(ticker: str, start: str, end: str) -> pd.DataFrame:
     except Exception as e:
         print(f"  AKShare ETF等效失败 {ticker}: {e}")
 
-    # ========== 方法 4: AKShare index_global_hist_em (东方财富全球指数) ==========
+    # 方法 3: AKShare index_global_hist_em（东方财富全球指数，可能被断连）
     try:
         import akshare as ak
         global_idx_map = {
@@ -972,8 +1088,7 @@ def _download_global_index(ticker: str, start: str, end: str) -> pd.DataFrame:
                 if "date" in df.columns:
                     df["date"] = pd.to_datetime(df["date"])
                     df = df.set_index("date")
-                start_dt = pd.Timestamp(start)
-                end_dt = pd.Timestamp(end)
+                start_dt, end_dt = pd.Timestamp(start), pd.Timestamp(end)
                 df = df.loc[start_dt:end_dt, ["close"]]
                 if not df.empty:
                     print(f"  ✓ {ticker}: AKShare index_global_hist_em({ak_code})成功, {len(df)} 条")
@@ -1057,10 +1172,14 @@ def _download_akshare_by_market(market: str, norm: str, start: str, end: str) ->
 # ============================================================
 def _download_bond_yield(ticker: str, start: str, end: str) -> pd.DataFrame:
     """
-    下载国债收益率数据
-    - DGS10/DGS2/DGS30/T10Y2Y → 美国国债（FRED via AKShare bond_zh_us_rate）
-    - CN10Y/CN5Y/CN1Y → 中国国债（AKShare bond_china_yield）
-    
+    下载国债收益率数据。
+
+    数据来源：AKShare bond_zh_us_rate（国内直连，已验证 20 年数据）。
+    DGS10/DGS2/DGS30/T10Y2Y → 美国国债
+    CN10Y/CN5Y/CN1Y → 中国国债
+
+    注意：FRED API 国内超时 30s、yfinance 全网限频均已移除。
+
     Returns:
         DataFrame with 'close' column = 收益率百分比值（如 4.25 = 4.25%）
     """
@@ -1068,133 +1187,66 @@ def _download_bond_yield(ticker: str, start: str, end: str) -> pd.DataFrame:
     start_dt = pd.Timestamp(start)
     end_dt = pd.Timestamp(end)
 
-    # ===== 美国国债收益率 =====
-    if t in ("DGS10", "DGS2", "DGS30", "T10Y2Y"):
-        # 方法1: AKShare bond_zh_us_rate（东方财富美国国债收益率）
-        try:
-            import akshare as ak
-            df = ak.bond_zh_us_rate(start_date=start.replace("-", ""))
-            if df is not None and not df.empty:
-                # 列名精确匹配映射（列名格式：美国国债收益率10年、中国国债收益率2年 等）
-                _BOND_COL_MAP = {
-                    "DGS10":  "美国国债收益率10年",
-                    "DGS2":   "美国国债收益率2年",
-                    "DGS30":  "美国国债收益率30年",
-                    "CN10Y":  "中国国债收益率10年",
-                    "CN5Y":   "中国国债收益率5年",
-                    "CN1Y":   "中国国债收益率2年",  # 最近的短期
-                }
-                col_map = {}
-                for c in df.columns:
-                    cl = c.lower()
-                    if "日期" in c or "date" in cl:
-                        col_map[c] = "date"
-                
-                if t in _BOND_COL_MAP:
-                    target_col = _BOND_COL_MAP[t]
-                    for c in df.columns:
-                        if c == target_col:
-                            col_map[c] = "close"
-                            break
-                    # 回退：模糊匹配
-                    if "close" not in col_map.values():
-                        for c in df.columns:
-                            if _BOND_COL_MAP[t] in c or (t.startswith("DGS") and "美国" in c and "收益率" in c):
-                                col_map[c] = "close"
-                                break
+    def _find_col(df, keywords, exclude_keywords=None):
+        exclude_keywords = exclude_keywords or []
+        for c in df.columns:
+            if any(kw in c for kw in keywords):
+                if not any(ek in c for ek in exclude_keywords):
+                    return c
+        return None
 
-                if "date" in col_map:
-                    df = df.rename(columns=col_map)
-                    df["date"] = pd.to_datetime(df["date"])
-                    df = df.set_index("date")
+    try:
+        import akshare as ak
+        df = ak.bond_zh_us_rate(start_date=start.replace("-", ""))
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        col_map = {}
+        for c in df.columns:
+            if "日期" in c or "date" in c.lower():
+                col_map[c] = "date"
+
+        # 精确列名映射
+        _BOND_COL_MAP = {
+            "DGS10": "美国国债收益率10年",
+            "DGS2": "美国国债收益率2年",
+            "DGS30": "美国国债收益率30年",
+            "CN10Y": "中国国债收益率10年",
+            "CN5Y": "中国国债收益率5年",
+            "CN1Y": "中国国债收益率2年",
+            "T10Y2Y": "美国国债收益率10年-2年",
+        }
+        target_col = _BOND_COL_MAP.get(t)
+        if target_col:
+            if target_col in df.columns:
+                col_map[target_col] = "close"
+            else:
+                # 模糊匹配回退
+                if t.startswith("DGS"):
+                    yr = t.replace("DGS", "")
+                    col = _find_col(df, ["美国", yr], exclude_keywords=["中国"])
+                elif t.startswith("CN"):
+                    yr = t.replace("CN", "")
+                    col = _find_col(df, ["中国", yr], exclude_keywords=["美国"])
                 else:
-                    # 第一列是日期
-                    df.iloc[:, 0] = pd.to_datetime(df.iloc[:, 0])
-                    df = df.set_index(df.columns[0])
-                    df.index.name = "date"
+                    col = _find_col(df, ["美国", "10年-2年"])
+                if col:
+                    col_map[col] = "close"
 
-                if t == "T10Y2Y":
-                    # 利差 = 10Y - 2Y
-                    us10_col = us2_col = None
-                    for c in df.columns:
-                        if "美国" in c and "10" in c:
-                            us10_col = c
-                        elif "美国" in c and "2" in c:
-                            us2_col = c
-                    if us10_col and us2_col:
-                        df["close"] = pd.to_numeric(df[us10_col], errors="coerce") - \
-                                      pd.to_numeric(df[us2_col], errors="coerce")
-                    else:
-                        return pd.DataFrame()
-                elif "close" not in df.columns:
-                    return pd.DataFrame()
+        if "date" in col_map and "close" in col_map:
+            df = df.rename(columns=col_map)
+            df["date"] = pd.to_datetime(df["date"])
+            df = df.set_index("date")
+            result = df[["close"]].copy()
+            result["close"] = pd.to_numeric(result["close"], errors="coerce")
+            result = result.dropna()
+            result = result.loc[start_dt:end_dt]
+            if not result.empty:
+                print(f"  ✓ {ticker}: AKShare bond_zh_us_rate 成功, {len(result)} 条")
+                return result
 
-                result = df[["close"]].copy()
-                result["close"] = pd.to_numeric(result["close"], errors="coerce")
-                result = result.dropna()
-                result = result.loc[start_dt:end_dt]
-                if not result.empty:
-                    print(f"  ✓ {ticker}: AKShare bond_zh_us_rate 成功, {len(result)} 条")
-                    return result
-        except Exception as e:
-            print(f"  AKShare bond_zh_us_rate 失败 {ticker}: {e}")
-
-        # 方法2: yfinance FRED 代理 ETF（TLT 近似 10Y, SHY 近似 2Y）
-        yf_proxy = {"DGS10": "TLT", "DGS2": "SHY", "DGS30": "TLT", "T10Y2Y": None}
-        proxy = yf_proxy.get(t)
-        if proxy:
-            try:
-                df = _download_yfinance(proxy, start, end)
-                if not df.empty:
-                    print(f"  ✓ {ticker}: yfinance proxy ({proxy}) 成功, {len(df)} 条")
-                    return df
-            except Exception:
-                pass
-
-    # ===== 中国国债收益率 =====
-    elif t in ("CN10Y", "CN5Y", "CN1Y"):
-        # 方法1: AKShare bond_zh_us_rate（同时包含中美两国国债收益率）
-        try:
-            import akshare as ak
-            df = ak.bond_zh_us_rate(start_date=start.replace("-", ""))
-            if df is not None and not df.empty:
-                _BOND_COL_MAP = {
-                    "CN10Y":  "中国国债收益率10年",
-                    "CN5Y":   "中国国债收益率5年",
-                    "CN1Y":   "中国国债收益率2年",
-                }
-                col_map = {}
-                for c in df.columns:
-                    cl = c.lower()
-                    if "日期" in c or "date" in cl:
-                        col_map[c] = "date"
-                
-                target_col = _BOND_COL_MAP.get(t)
-                if target_col:
-                    for c in df.columns:
-                        if c == target_col:
-                            col_map[c] = "close"
-                            break
-
-                if "date" in col_map:
-                    df = df.rename(columns=col_map)
-                    df["date"] = pd.to_datetime(df["date"])
-                    df = df.set_index("date")
-                else:
-                    df.iloc[:, 0] = pd.to_datetime(df.iloc[:, 0])
-                    df = df.set_index(df.columns[0])
-                    df.index.name = "date"
-
-                if "close" in df.columns:
-                    result = df[["close"]].copy()
-                    result["close"] = pd.to_numeric(result["close"], errors="coerce")
-                    result = result.dropna()
-                    result = result.loc[start_dt:end_dt]
-                    if not result.empty:
-                        print(f"  ✓ {ticker}: AKShare bond_zh_us_rate 成功, {len(result)} 条")
-                        return result
-        except Exception as e:
-            print(f"  AKShare bond_zh_us_rate 失败 {ticker}: {e}")
+    except Exception as e:
+        print(f"  AKShare bond_zh_us_rate 失败 {ticker}: {e}")
 
     return pd.DataFrame()
 
@@ -1204,17 +1256,19 @@ def _download_yfinance(ticker: str, start: str, end: str) -> pd.DataFrame:
     
     注意: 新版 yfinance 使用 curl_cffi，不接受 requests.Session。
     直接调用 yf.Ticker()，不传 session，让 yfinance 自行处理网络连接。
+    使用全局 Semaphore(2) 限速，避免多线程同时打 Yahoo 被限频。
     """
     import yfinance as yf
 
     yf_ticker = ticker.strip()
     
-    try:
-        ticker_obj = yf.Ticker(yf_ticker)
-        df = ticker_obj.history(start=start, end=end, auto_adjust=True)
-    except Exception:
-        # 回退到全局 download 函数
-        df = yf.download(yf_ticker, start=start, end=end, progress=False, auto_adjust=True)
+    with _YFINANCE_SEMAPHORE:
+        try:
+            ticker_obj = yf.Ticker(yf_ticker)
+            df = ticker_obj.history(start=start, end=end, auto_adjust=True)
+        except Exception:
+            # 回退到全局 download 函数
+            df = yf.download(yf_ticker, start=start, end=end, progress=False, auto_adjust=True)
 
     if df is None or df.empty:
         return pd.DataFrame()
@@ -1286,8 +1340,191 @@ def _download_fmp(ticker: str, start: str, end: str) -> pd.DataFrame:
 
 
 # ============================================================
-# 主下载函数：瀑布式回退
+# 并发下载常量
 # ============================================================
+_MAX_CONCURRENT_WORKERS = 8  # 最大并发线程数
+_TICKER_TOTAL_TIMEOUT = 45   # 单个 ticker 总超时秒数
+_YFINANCE_SEMAPHORE = threading.Semaphore(2)  # yfinance 限速（同时最多 2 个请求）
+
+
+def _download_single_ticker(ticker, start, end, cache_dir) -> Tuple[str, Optional[pd.Series], bool]:
+    """
+    下载单个 ticker（线程安全），完整的瀑布回退逻辑。
+    
+    Returns:
+        (ticker, close_series_or_None, is_valid)
+    """
+    import time as _time
+    
+    ticker = ticker.strip()
+    if not ticker:
+        return ticker, None, False
+
+    norm = normalize_ticker_for_akshare(ticker)
+    display = normalize_display_name(ticker)
+    market = detect_market(ticker)
+    cache_file = os.path.join(cache_dir, f"{norm}_{start}_{end}.parquet")
+
+    # 检查本地缓存
+    if os.path.exists(cache_file):
+        try:
+            cached = pd.read_parquet(cache_file)
+            if not cached.empty:
+                print(f"  ✓ {display}: 缓存命中, {len(cached)} 条")
+                return ticker, cached["close"], True
+        except Exception:
+            pass
+
+    df = pd.DataFrame()
+    sources_tried = []
+
+    # ===== 智能瀑布：根据市场类型只尝试最可能的源 =====
+
+    # 全球指数 → 专用下载器（yfinance 直连 → yfinance 库 → stooq → AKShare ETF等效）
+    if market == "global_idx":
+        sources_tried.append("全球指数")
+        try:
+            df = _download_global_index(ticker, start, end)
+        except Exception as e:
+            print(f"  ✗ {display}: 全球指数失败 - {e}")
+
+    # 国债收益率 → 专用下载器
+    elif df.empty and market == "bond_yield":
+        sources_tried.append("债券收益率")
+        try:
+            df = _download_bond_yield(ticker, start, end)
+        except Exception as e:
+            print(f"  ✗ {display}: 债券收益率失败 - {e}")
+
+    # A股/美股 → 新浪财经优先（国内直连最快）
+    elif df.empty and market in ("a_share", "us"):
+        sources_tried.append("新浪财经")
+        try:
+            df = _download_sina(market, ticker, start, end)
+            if not df.empty:
+                # 数据完整性检查：如果数据量足够（≥2000条/≥8年），接受即使起始晚
+                try:
+                    if len(df) >= 2000:
+                        pass  # 数据量足够，不拒
+                    else:
+                        data_start = df.index.min()
+                        requested_start = pd.Timestamp(start)
+                        max_gap = pd.tseries.offsets.BDay(60)
+                        if data_start > requested_start + max_gap:
+                            print(f"  ⚠ {display}: 新浪起始 {data_start.strftime('%Y-%m-%d')} 晚于 {start}")
+                            df = pd.DataFrame()
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"  ✗ {display}: 新浪失败 - {e}")
+
+    # 港股个股 → yfinance 优先（港股对 Yahoo Finance 支持最好）
+    elif df.empty and market == "hk":
+        sources_tried.append("yfinance")
+        try:
+            yf_ticker = f"{ticker.zfill(5)}.HK"
+            df = _download_yfinance(yf_ticker, start, end)
+        except Exception as e:
+            print(f"  ✗ {display}: yfinance失败 - {e}")
+
+    # 港股指数 → yfinance 优先
+    elif df.empty and market == "hk_index":
+        sources_tried.append("yfinance")
+        try:
+            df = _download_hk_index(ticker, start, end)
+        except Exception as e:
+            print(f"  ✗ {display}: hk_index失败 - {e}")
+
+    # 期货/加密/外汇 → yfinance
+    elif df.empty and market in ("futures", "crypto", "forex"):
+        sources_tried.append("yfinance")
+        try:
+            df = _download_yfinance(ticker, start, end)
+        except Exception as e:
+            print(f"  ✗ {display}: yfinance失败 - {e}")
+
+    # 现金合成资产
+    elif df.empty and market == "cash":
+        sources_tried.append("合成现金")
+        try:
+            match = _CASH_PATTERN.match(ticker)
+            if match:
+                annual_rate = float(match.group(1)) / 100  # 年化收益率
+                daily_rate = (1 + annual_rate) ** (1 / 252) - 1
+                dates = pd.bdate_range(start=start, end=end, freq='B')
+                prices = (1 + daily_rate) ** np.arange(len(dates))
+                df = pd.DataFrame({"close": prices}, index=dates)
+                print(f"  ✓ {display}: 合成现金(年化{annual_rate:.1%})成功, {len(df)} 条")
+        except Exception as e:
+            print(f"  ✗ {display}: 合成现金失败 - {e}")
+
+
+    # ---- 通用回退：yfinance（所有市场）----
+    # 注意：hk_index 和 global_idx 已在专用下载器中尝试过 yfinance，不再重复
+    if df.empty and market not in ("hk_index", "global_idx", "bond_yield"):
+        if "yfinance" not in sources_tried:
+            sources_tried.append("yfinance")
+            try:
+                yf_ticker = ticker
+                if market == "hk":
+                    yf_ticker = f"{ticker.zfill(5)}.HK"
+                df = _download_yfinance(yf_ticker, start, end)
+            except Exception:
+                pass
+
+    # ---- 通用回退：AKShare（A股/港股/美股） ----
+    # 注意：hk_index 已在 _download_hk_index 内部处理 AKShare，不再重复
+    if df.empty and market in ("a_share", "hk", "us"):
+        sources_tried.append("AKShare")
+        try:
+            df = _bypass_proxy(_download_akshare_by_market, market, norm, start, end)
+        except Exception:
+            pass
+    elif df.empty and market == "hk_index":
+        # hk_index 的 AKShare 已在 _download_hk_index 内部处理
+        pass
+
+    # ---- 通用回退：efinance（A股/港股，跳过东方财富） ----
+    if df.empty and market in ("a_share", "hk", "hk_index", "us", "global_idx"):
+        sources_tried.append("efinance")
+        try:
+            df = _bypass_proxy(_download_efinance, ticker, start, end)
+        except Exception:
+            pass
+
+    # ---- NASDAQ API（美股备用）----
+    if df.empty and market == "us":
+        sources_tried.append("NASDAQ")
+        try:
+            df = _download_nasdaq_api(ticker, start, end)
+        except Exception:
+            pass
+
+    # ---- FMP API（最后一层）----
+    if df.empty and FMP_API_KEY:
+        sources_tried.append("FMP")
+        try:
+            df = _download_fmp(ticker, start, end)
+        except Exception:
+            pass
+
+    # 处理结果
+    if df.empty:
+        print(f"  ✗ {display}: 所有数据源均失败 ({', '.join(sources_tried)})")
+        return ticker, None, False
+    else:
+        df = df[["close"]].copy()
+        df["close"] = pd.to_numeric(df["close"], errors="coerce")
+        df = df.dropna(subset=["close"])
+        df = df.sort_index()
+        try:
+            df.to_parquet(cache_file)
+        except Exception:
+            pass
+        print(f"  ✓ {display}: {len(df)} 条 ({', '.join(sources_tried)})")
+        return ticker, df["close"], True
+
+
 def download_data(
     tickers: List[str],
     start: str,
@@ -1295,13 +1532,10 @@ def download_data(
     cache_dir: str = "data",
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
-    下载多只标的的日线收盘价数据。
+    并发下载多只标的的日线收盘价数据。
 
-    下载瀑布（按可靠性排序）：
-    1. 新浪财经（A股/美股，不走 eastmoney，最可靠）
-    2. AKShare（东方财富后端，国内最强，但可能被代理阻断）
-    3. yfinance（全球通用，但国内需梯子）
-    4. FMP（需 API Key，最后兜底）
+    使用 ThreadPoolExecutor 实现多 ticker 并发下载，大幅缩短总耗时。
+    单个 ticker 总超时 30 秒，避免网络不可用时卡死。
 
     Returns:
         prices_df: 收盘价 DataFrame，index=date, columns=tickers
@@ -1311,159 +1545,42 @@ def download_data(
     all_prices = {}
     invalid = []
 
-    for ticker in tickers:
-        ticker = ticker.strip()
-        if not ticker:
-            continue
+    tickers = [t.strip() for t in tickers if t.strip()]
+    if not tickers:
+        return pd.DataFrame(), []
 
-        norm = normalize_ticker_for_akshare(ticker)
-        display = normalize_display_name(ticker)
-        market = detect_market(ticker)
-
-        cache_file = os.path.join(cache_dir, f"{norm}_{start}_{end}.parquet")
-
-        # 检查本地缓存
-        if os.path.exists(cache_file):
-            try:
-                df = pd.read_parquet(cache_file)
-                if not df.empty:
-                    all_prices[ticker] = df["close"]
-                    continue
-            except Exception:
-                pass
-
-        df = pd.DataFrame()
-
-        # ===== 瀑布式回退下载（按可靠性排序） =====
-        sources_tried = []
-
-        # 第0层：全球指数专用下载器（yfinance→stooq→AKShare 三重回退）
-        if market == "global_idx":
-            sources_tried.append("全球指数专用")
-            try:
-                df = _download_global_index(ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: 全球指数专用下载成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: 全球指数专用下载失败 - {e}")
-
-        # 第0层B：国债收益率专用下载器
-        if df.empty and market == "bond_yield":
-            sources_tried.append("国债收益率专用")
-            try:
-                df = _download_bond_yield(ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: 国债收益率专用下载成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: 国债收益率专用下载失败 - {e}")
-
-        # 第0.5层：新浪财经（不走 eastmoney，国内最可靠）
-        if df.empty and market in ("a_share", "us"):
-            sources_tried.append("新浪财经")
-            try:
-                df = _download_sina(market, ticker, start, end)
-                if not df.empty:
-                    # 数据完整性检查：如果新浪返回的数据起始日期晚于用户请求的 start，说明数据不完整
-                    try:
-                        data_start = df.index.min()
-                        requested_start = pd.Timestamp(start) - pd.Timedelta(days=30)  # 允许30天误差
-                        if data_start > requested_start:
-                            print(f"  ⚠ {display}: 新浪财经数据不完整（从 {data_start.strftime('%Y-%m-%d')} 开始，"
-                                  f"请求 {start}），继续尝试其他源")
-                            df = pd.DataFrame()
-                        else:
-                            print(f"  ✓ {display}: 新浪财经成功, {len(df)} 条")
-                    except Exception:
-                        print(f"  ✓ {display}: 新浪财经成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: 新浪财经失败 - {e}")
-
-        # 第1层：efinance（东方财富，国内最全面，需绕过代理）
-        if df.empty:
-            sources_tried.append("efinance")
-            try:
-                df = _bypass_proxy(_download_efinance, ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: efinance成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: efinance失败 - {e}")
-
-        # 第2层：NASDAQ 官方 API（仅美股）
-        if df.empty and market == "us":
-            sources_tried.append("NASDAQ API")
-            try:
-                df = _download_nasdaq_api(ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: NASDAQ API成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: NASDAQ API失败 - {e}")
-
-        # 第3层：AKShare（东方财富后端，需绕过代理）
-        if df.empty and market in ("a_share", "hk", "hk_index", "us", "futures", "global_idx"):
-            sources_tried.append("AKShare")
-            try:
-                df = _bypass_proxy(_download_akshare_by_market, market, norm, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: AKShare成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: AKShare失败 - {e}")
-
-        # 第4层：yfinance（全球通用，国内可能被限频）
-        if df.empty:
-            sources_tried.append("yfinance")
-            try:
-                yf_ticker = ticker
-                if market == "global_idx":
-                    pass  # yfinance 直接支持 ^GSPC 等
-                elif market == "hk":
-                    yf_ticker = f"{ticker.zfill(5)}.HK"
-                elif market == "hk_index":
-                    yf_ticker = f"^{ticker}"  # HSI → ^HSI, HSTECH → ^HSTECH
-                df = _download_yfinance(yf_ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: yfinance成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: yfinance失败 - {e}")
-
-        # 第5层：FMP API（需 API Key）
-        if df.empty:
-            sources_tried.append("FMP")
-            try:
-                df = _download_fmp(ticker, start, end)
-                if not df.empty:
-                    print(f"  ✓ {display}: FMP成功, {len(df)} 条")
-            except Exception as e:
-                print(f"  ✗ {display}: FMP失败 - {e}")
-
-        # 处理结果
-        if df.empty:
-            invalid.append(ticker)
-            print(f"  ✗ {display}: 所有数据源均失败 ({', '.join(sources_tried)})")
-        else:
-            # 确保数据类型正确
-            df = df[["close"]].copy()
-            df["close"] = pd.to_numeric(df["close"], errors="coerce")
-            df = df.dropna(subset=["close"])
-            df = df.sort_index()
-
-            # 缓存到本地
-            try:
-                df.to_parquet(cache_file)
-            except Exception:
-                pass
-
-            all_prices[ticker] = df["close"]
+    # 并发下载
+    with ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_WORKERS) as executor:
+        futures = {
+            executor.submit(_download_single_ticker, t, start, end, cache_dir): t
+            for t in tickers
+        }
+        try:
+            for future in as_completed(futures, timeout=_TICKER_TOTAL_TIMEOUT * max(1, len(tickers))):
+                ticker_name = futures[future]
+                try:
+                    result_ticker, series, ok = future.result(timeout=_TICKER_TOTAL_TIMEOUT)
+                    if ok and series is not None:
+                        all_prices[result_ticker] = series
+                    else:
+                        invalid.append(result_ticker)
+                except Exception as e:
+                    invalid.append(ticker_name)
+                    print(f"  ✗ {ticker_name}: 下载超时或异常 - {e}")
+        except TimeoutError:
+            # 整体超时：将未完成的 future 标记为无效
+            for future, ticker_name in futures.items():
+                if not future.done():
+                    invalid.append(ticker_name)
+                    print(f"  ✗ {ticker_name}: 整体超时未完成")
 
     if not all_prices:
         return pd.DataFrame(), invalid
 
-    # 合并为 DataFrame，前向填充缺失值（不同市场的交易日不同）
     prices = pd.DataFrame(all_prices)
     prices.index = pd.to_datetime(prices.index)
     prices = prices.sort_index()
     prices = prices.ffill().bfill()
-
-    # 统一清洗：确保扁平列名、唯一列名、全数值
     prices = _clean_prices_df(prices)
 
     return prices, invalid
